@@ -45,9 +45,9 @@ type QueryParameter struct {
 //
 // All field names are replaced with the safe database column names from the specified table.
 // All user input strings are passed via query parameters, so the returned query is SQL injection safe.
-func (t *Table) WhereClause(filter *Filter, parameterPrefix string) (string, []QueryParameter, error) {
+func (t *Table) WhereClause(filter *Filter, parameterPrefix string) (string, map[string]any, error) {
 	if filter.Expression == nil {
-		return "(TRUE)", []QueryParameter{}, nil
+		return "(TRUE)", map[string]any{}, nil
 	}
 
 	q := &whereClause{
@@ -57,9 +57,14 @@ func (t *Table) WhereClause(filter *Filter, parameterPrefix string) (string, []Q
 
 	clause, err := q.expressionQuery(filter.Expression)
 	if err != nil {
-		return "", []QueryParameter{}, err
+		return "", map[string]any{}, err
 	}
-	return clause, q.parameters, nil
+
+	params := make(map[string]any, len(q.parameters))
+	for _, v := range q.parameters {
+		params[v.Name] = v.Value
+	}
+	return clause, params, nil
 }
 
 // expressionQuery returns the SQL expression equivalent to the given

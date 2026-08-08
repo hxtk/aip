@@ -10,6 +10,8 @@ import (
 	"github.com/tink-crypto/tink-go/v2/tink"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 var (
@@ -21,16 +23,24 @@ var (
 func DecodeCursor[S any, M interface {
 	proto.Message
 	*S
-}](token string, order []OrderBy, aead tink.AEAD, aad []byte) (M, error) {
+}](token string, order []OrderBy, aead tink.AEAD, aad []byte) (CursorValue, error) {
+	if len(order) < 1 {
+		return CursorValue{}, fmt.Errorf("can't create unordered cursor")
+	}
+
+	if token == "" {
+		return CursorValue{first: true}, nil
+	}
+
 	cipher, err := base64.RawURLEncoding.DecodeString(token)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidPageToken, err)
+		return CursorValue{}, fmt.Errorf("%w: %w", ErrInvalidPageToken, err)
 	}
 
 	aad = slices.Concat(aad, []byte{0}, serializeOrderByText(order))
 	data, err := aead.Decrypt(cipher, aad)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidPageToken, err)
+		return CursorValue{}, fmt.Errorf("%w: %w", ErrInvalidPageToken, err)
 	}
 
 	var zero S
@@ -38,10 +48,13 @@ func DecodeCursor[S any, M interface {
 
 	err = proto.Unmarshal(data, msg)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidPageToken, err)
+		return CursorValue{}, fmt.Errorf("%w: %w", ErrInvalidPageToken, err)
 	}
 
-	return msg, nil
+	return CursorValue{
+		m:     msg,
+		order: order,
+	}, nil
 }
 
 // CursorFilter generates a filter from a proto.Message and an iteration order.
@@ -49,18 +62,29 @@ func DecodeCursor[S any, M interface {
 // If the order validates for the message type, it returns a function
 // that accept a proto.Message value of the same type and returns true
 // if the parameter comes after the cursor message in the sort order.
-func CursorFilter[M proto.Message](cursor M, order []OrderBy) (func(M) bool, error) {
-	less, err := Less[M](order)
+func CursorFilter[S any, M interface {
+	*S
+	proto.Message
+}](cursor CursorValue) (func(M) bool, error) {
+	m, ok := cursor.m.(M)
+	if !ok {
+		return nil, fmt.Errorf("cursor (%T) and filter (%T) types don't match", new(S), cursor.m)
+	}
+
+	less, err := Less[M](cursor.order)
 	if err != nil {
 		return nil, err
 	}
 
 	return func(msg M) bool {
-		return less(cursor, msg)
+		return less(m, msg)
 	}, nil
 }
 
 func NewCursor(m proto.Message, order []OrderBy, aead tink.AEAD, aad []byte) (string, error) {
+	if len(order) < 1 {
+		return "", fmt.Errorf("can't create unordered cursor")
+	}
 	pruned, err := pruneMessage(m, order)
 	if err != nil {
 		return "", fmt.Errorf("pruning message: %w", err)
@@ -140,4 +164,142 @@ func copyFieldPath(src, dst protoreflect.Message, segments []string) error {
 	}
 
 	return copyFieldPath(val.Message(), childDst, segments[1:])
+}
+
+type CursorValue struct {
+	m     proto.Message
+	order []OrderBy
+	first bool
+}
+
+// PageWhereClause returns a WHERE clause and parameter bindings for a Page Token.
+//
+// Minimally, the returned clause shall be "TRUE" if no OrderBy is provided, or if
+// a "First Page" token (the result of parsing the empty string) is passed.
+//
+// The returned parameters shall be prefixed with the given prefix to avoid
+// name collisions.
+func (t *Table) PageWhereClause(page CursorValue, prefix string) (string, map[string]any, error) {
+	if len(page.order) == 0 || page.first {
+		return "TRUE", nil, nil
+	}
+
+	lhs := make([]string, 0, len(page.order))
+	rhs := make([]string, 0, len(page.order))
+	args := make(map[string]any, len(page.order))
+
+	values, err := pageTokenTokenize(page.m, page.order)
+	if err != nil {
+		return "", nil, err
+	}
+
+	for i, v := range page.order {
+		col, err := t.SortableColumnByFieldPath(v.FieldPath)
+		if err != nil {
+			return "", nil, err
+		}
+
+		param := fmt.Sprintf("%s%d", prefix, i)
+		if col.argSubstitute == nil {
+			args[param] = values[i]
+		} else if s, ok := values[i].(string); ok {
+			args[param] = col.argSubstitute(s)
+		} else {
+			return "", nil, fmt.Errorf("page values for substituted fields must be strings")
+		}
+
+		if v.Descending {
+			lhs = append(lhs, "@"+param)
+			rhs = append(rhs, col.databaseName)
+		} else {
+			lhs = append(lhs, col.databaseName)
+			rhs = append(rhs, "@"+param)
+		}
+	}
+
+	lhsExpr := strings.Join(lhs, ", ")
+	rhsExpr := strings.Join(rhs, ", ")
+	return fmt.Sprintf("((%s) > (%s))", lhsExpr, rhsExpr), args, nil
+}
+
+func pageTokenTokenize(m proto.Message, order []OrderBy) ([]any, error) {
+	out := make([]any, 0, len(order))
+	for _, v := range order {
+		val, err := fieldByPath(m, v.FieldPath.String())
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, val)
+	}
+	return out, nil
+}
+
+func fieldByPath(m proto.Message, path string) (any, error) {
+	msg := m.ProtoReflect()
+	md := msg.Descriptor()
+	var out any
+	if !rangeFields(path, func(field string) bool {
+		if md == nil {
+			return false
+		}
+
+		fd := md.Fields().ByName(protoreflect.Name(field))
+		if fd == nil {
+			return false
+		}
+
+		switch fd.Kind() {
+		case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Fixed32Kind:
+			out = msg.Get(fd).Int()
+		case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Fixed64Kind:
+			out = msg.Get(fd).Int()
+		case protoreflect.FloatKind, protoreflect.DoubleKind:
+			out = msg.Get(fd).Float()
+		case protoreflect.MessageKind:
+			msg = msg.Get(fd).Message()
+			out = msg
+		case protoreflect.BytesKind:
+			out = msg.Get(fd).Bytes()
+		case protoreflect.EnumKind:
+			out = string(fd.Enum().Values().ByNumber(msg.Get(fd).Enum()).Name())
+		default:
+			out = msg.Get(fd).String()
+		}
+
+		md = fd.Message()
+		return true
+	}) {
+		return nil, errors.New("invalid path")
+	}
+
+	switch v := out.(type) {
+	case *timestamppb.Timestamp:
+		return v.AsTime(), nil
+	case *durationpb.Duration:
+		return v.AsDuration(), nil
+	default:
+		return v, nil
+	}
+}
+
+// rangeFields is like strings.Split(path, "."), but avoids allocations by
+// iterating over each field in place and calling a iterator function.
+func rangeFields(path string, f func(field string) bool) bool {
+	for {
+		var field string
+		if i := strings.IndexByte(path, '.'); i >= 0 {
+			field, path = path[:i], path[i:]
+		} else {
+			field, path = path, ""
+		}
+
+		if !f(field) {
+			return false
+		}
+
+		if path == "" {
+			return true
+		}
+		path = strings.TrimPrefix(path, ".")
+	}
 }
